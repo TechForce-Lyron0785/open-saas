@@ -1,28 +1,23 @@
-import { HttpError } from "wasp/server";
-import type {
-  GenerateCheckoutSession,
-  GetCustomerPortalUrl,
-} from "wasp/server/operations";
-import * as z from "zod";
-import { PaymentPlanId, paymentPlans } from "../payment/plans";
-import { ensureArgsSchemaOrThrowHttpError } from "../server/validation";
-import { paymentProcessor } from "./paymentProcessor";
+import * as z from 'zod';
+import type { GenerateCheckoutSession, GetCustomerPortalUrl } from 'wasp/server/operations';
+import { PaymentPlanId, paymentPlans } from '../payment/plans';
+import { paymentProcessor } from './paymentProcessor';
+import { HttpError } from 'wasp/server';
+import { ensureValidArgsOrThrowHttpError } from '../server/schema';
 
 export type CheckoutSession = {
   sessionUrl: string | null;
   sessionId: string;
 };
 
-const generateCheckoutSessionSchema = z.nativeEnum(PaymentPlanId);
-
-type GenerateCheckoutSessionInput = z.infer<
-  typeof generateCheckoutSessionSchema
->;
+const generateCheckoutSessionArgsSchema = z.nativeEnum(PaymentPlanId, {
+  message: 'Invalid payment plan ID provided.',
+});
 
 export const generateCheckoutSession: GenerateCheckoutSession<
-  GenerateCheckoutSessionInput,
+  z.infer<typeof generateCheckoutSessionArgsSchema>,
   CheckoutSession
-> = async (rawPaymentPlanId, context) => {
+> = async (rawArgs: unknown, context) => {
   if (!context.user) {
     throw new HttpError(
       401,
@@ -41,7 +36,8 @@ export const generateCheckoutSession: GenerateCheckoutSession<
     throw new HttpError(403, "User needs an email to make a payment.");
   }
 
-  const paymentPlan = paymentPlans[paymentPlanId];
+  const args = ensureValidArgsOrThrowHttpError(rawArgs, generateCheckoutSessionArgsSchema);
+  const paymentPlan = paymentPlans[args];
   const { session } = await paymentProcessor.createCheckoutSession({
     userId,
     userEmail,
