@@ -1,7 +1,8 @@
-import Stripe from "stripe";
-import { User } from "wasp/entities";
-import { config } from "wasp/server";
-import { stripeClient } from "./stripeClient";
+import type { StripeMode } from './paymentProcessor';
+
+import Stripe from 'stripe';
+import { stripe } from './stripeClient';
+import { assertUnreachable } from '../../shared/utils';
 
 /**
  * Returns a Stripe customer for the given User email, creating a customer if none exist.
@@ -24,47 +25,57 @@ export async function ensureStripeCustomer(
 }
 
 interface CreateStripeCheckoutSessionParams {
-  priceId: Stripe.Price["id"];
-  customerId: Stripe.Customer["id"];
-  mode: Stripe.Checkout.Session.Mode;
+  priceId: string;
+  customerId: string;
+  mode: StripeMode;
 }
 
-export function createStripeCheckoutSession({
+export async function createStripeCheckoutSession({
   priceId,
   customerId,
   mode,
-}: CreateStripeCheckoutSessionParams): Promise<Stripe.Checkout.Session> {
-  return stripeClient.checkout.sessions.create({
-    customer: customerId,
-    line_items: [
-      {
-        price: priceId,
-        quantity: 1,
+}: CreateStripeCheckoutSessionParams) {
+  try {
+    const paymentIntentData = getPaymentIntentData({ mode, priceId });
+
+    return await stripe.checkout.sessions.create({
+      line_items: [
+        {
+          price: priceId,
+          quantity: 1,
+        },
+      ],
+      mode: mode,
+      success_url: `${DOMAIN}/checkout?success=true`,
+      cancel_url: `${DOMAIN}/checkout?canceled=true`,
+      automatic_tax: { enabled: true },
+      customer_update: {
+        address: 'auto',
       },
-    ],
-    mode,
-    success_url: `${config.frontendUrl}/checkout?status=success`,
-    cancel_url: `${config.frontendUrl}/checkout?status=canceled`,
-    automatic_tax: { enabled: true },
-    allow_promotion_codes: true,
-    customer_update: {
-      address: "auto",
-    },
-    invoice_creation: getInvoiceCreationConfig(mode),
-  });
+      customer: customerId,
+      // Stripe only allows us to pass payment intent metadata for one-time payments, not subscriptions.
+      // We do this so that we can capture priceId in the payment_intent.succeeded webhook
+      // and easily confirm the user's payment based on the price id. For subscriptions, we can get the price id
+      // in the customer.subscription.updated webhook via the line_items field.
+      payment_intent_data: paymentIntentData,
+    });
+  } catch (error) {
+    console.error(error);
+    throw error;
+  }
 }
 
-/**
- * Stripe automatically creates invoices for subscriptions.
- * For one-time payments, we must enable them manually.
- * However, enabling invoices for subscriptions will throw an error.
- */
-function getInvoiceCreationConfig(
-  mode: Stripe.Checkout.Session.Mode,
-): Stripe.Checkout.SessionCreateParams["invoice_creation"] {
-  return mode === "payment"
-    ? {
-        enabled: true,
-      }
-    : undefined;
+function getPaymentIntentData({ mode, priceId }: { mode: StripeMode; priceId: string }):
+  | {
+      metadata: { priceId: string };
+    }
+  | undefined {
+  switch (mode) {
+    case 'subscription':
+      return undefined;
+    case 'payment':
+      return { metadata: { priceId } };
+    default:
+      assertUnreachable(mode);
+  }
 }

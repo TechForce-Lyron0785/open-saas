@@ -99,8 +99,8 @@ test("AI schedule generation fails on 4th attempt", async () => {
   expect(schedule).not.toContainText(task2, { ignoreCase: true });
 });
 
-test("Make test payment with Stripe for hobby plan", async () => {
-  const planId = "hobby";
+test('Make test payment with Stripe for hobby plan', async () => {
+  const planId = 'hobby';
   await makeStripePayment({ test, page, planId });
 });
 

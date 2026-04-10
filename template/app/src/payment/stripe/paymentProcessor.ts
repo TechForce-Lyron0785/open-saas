@@ -20,21 +20,11 @@ import { stripeMiddlewareConfigFn, stripeWebhook } from "./webhook";
 import { getPaymentProcessorPlanId } from "../paymentProcessorPlans";
 
 export const stripePaymentProcessor: PaymentProcessor = {
-  id: "stripe",
-  createCheckoutSession: async ({
-    userId,
-    userEmail,
-    paymentPlan,
-    prismaUserDelegate,
-  }: CreateCheckoutSessionArgs) => {
-    const customer = await ensureStripeCustomer(userEmail);
-
-    await updateUserPaymentProcessorUserId(
-      { userId, paymentProcessorUserId: customer.id },
-      prismaUserDelegate,
-    );
-
-    const checkoutSession = await createStripeCheckoutSession({
+  id: 'stripe',
+  createCheckoutSession: async ({ userId, userEmail, paymentPlan, prismaUserDelegate }: CreateCheckoutSessionArgs) => {
+    const customer = await fetchStripeCustomer(userEmail);
+    const stripeSession = await createStripeCheckoutSession({
+      priceId: paymentPlan.getPaymentProcessorPlanId(),
       customerId: customer.id,
       priceId: getPaymentProcessorPlanId(paymentPlan),
       mode: paymentPlanEffectToStripeCheckoutSessionMode(paymentPlan.effect),

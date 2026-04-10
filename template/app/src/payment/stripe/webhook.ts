@@ -1,257 +1,166 @@
-import { type PrismaClient } from "@prisma/client";
-import express from "express";
-import type { Stripe } from "stripe";
-import { env, type MiddlewareConfigFn } from "wasp/server";
-import { type PaymentsWebhook } from "wasp/server/api";
-import { emailSender } from "wasp/server/email";
-import { assertUnreachable } from "../../shared/utils";
-import { UnhandledWebhookEventError } from "../errors";
-import {
-  PaymentPlanId,
-  paymentPlans,
-  SubscriptionStatus,
-} from "../plans";
-import { getPaymentPlanIdByPaymentProcessorPlanId } from "../paymentProcessorPlans";
-import { updateUserCredits, updateUserSubscription } from "../user";
-import { stripeClient } from "./stripeClient";
+import { type MiddlewareConfigFn, HttpError } from 'wasp/server';
+import { type PaymentsWebhook } from 'wasp/server/api';
+import { type PrismaClient } from '@prisma/client';
+import express from 'express';
+import { Stripe } from 'stripe';
+import { stripe } from './stripeClient';
+import { paymentPlans, PaymentPlanId, SubscriptionStatus, PaymentPlanEffect, PaymentPlan } from '../plans';
+import { updateUserStripePaymentDetails } from './paymentDetails';
+import { emailSender } from 'wasp/server/email';
+import { assertUnreachable } from '../../shared/utils';
+import { requireNodeEnvVar } from '../../server/utils';
+import { z } from 'zod';
 
-/**
- * Stripe requires a raw request to construct events successfully.
- */
-export const stripeMiddlewareConfigFn: MiddlewareConfigFn = (
-  middlewareConfig,
-) => {
-  middlewareConfig.delete("express.json");
-  middlewareConfig.set(
-    "express.raw",
-    express.raw({ type: "application/json" }),
-  );
+export const stripeWebhook: PaymentsWebhook = async (request, response, context) => {
+  const secret = requireNodeEnvVar('STRIPE_WEBHOOK_SECRET');
+  const sig = request.headers['stripe-signature'];
+  if (!sig) {
+    throw new HttpError(400, 'Stripe Webhook Signature Not Provided');
+  }
+  let event: Stripe.Event;
+  try {
+    event = stripe.webhooks.constructEvent(request.body, sig, secret);
+  } catch (err) {
+    throw new HttpError(400, 'Error Constructing Stripe Webhook Event');
+  }
+  const prismaUserDelegate = context.entities.User;
+  switch (event.type) {
+    case 'checkout.session.completed':
+      const session = event.data.object as Stripe.Checkout.Session;
+      await handleCheckoutSessionCompleted(session, prismaUserDelegate);
+      break;
+    case 'invoice.paid':
+      const invoice = event.data.object as Stripe.Invoice;
+      await handleInvoicePaid(invoice, prismaUserDelegate);
+      break;
+    case 'payment_intent.succeeded':
+      const paymentIntent = event.data.object as Stripe.PaymentIntent;
+      await handlePaymentIntentSucceeded(paymentIntent, prismaUserDelegate);
+      break;
+    case 'customer.subscription.updated':
+      const updatedSubscription = event.data.object as Stripe.Subscription;
+      await handleCustomerSubscriptionUpdated(updatedSubscription, prismaUserDelegate);
+      break;
+    case 'customer.subscription.deleted':
+      const deletedSubscription = event.data.object as Stripe.Subscription;
+      await handleCustomerSubscriptionDeleted(deletedSubscription, prismaUserDelegate);
+      break;
+    default:
+      // If you'd like to handle more events, you can add more cases above.
+      // When deploying your app, you configure your webhook in the Stripe dashboard to only send the events that you're
+      // handling above and that are necessary for the functioning of your app. See: https://docs.opensaas.sh/guides/deploying/#setting-up-your-stripe-webhook 
+      // In development, it is likely that you will receive other events that you are not handling, and that's fine. These can be ignored without any issues.
+      console.error('Unhandled event type: ', event.type);
+  }
+  response.json({ received: true }); // Stripe expects a 200 response to acknowledge receipt of the webhook
+};
+
+export const stripeMiddlewareConfigFn: MiddlewareConfigFn = (middlewareConfig) => {
+  // We need to delete the default 'express.json' middleware and replace it with 'express.raw' middleware
+  // because webhook data in the body of the request as raw JSON, not as JSON in the body of the request.
+  middlewareConfig.delete('express.json');
+  middlewareConfig.set('express.raw', express.raw({ type: 'application/json' }));
   return middlewareConfig;
 };
 
-export const stripeWebhook: PaymentsWebhook = async (
-  request,
-  response,
-  context,
-) => {
-  const prismaUserDelegate = context.entities.User;
-  try {
-    const event = constructStripeEvent(request);
-
-    // If you'd like to handle more events, you can add more cases below.
-    // When deploying your app, you configure your webhook in the Stripe dashboard
-    // to only send the events that you're handling above.
-    // See: https://docs.opensaas.sh/guides/deploying/#setting-up-your-stripe-webhook
-    switch (event.type) {
-      case "invoice.paid":
-        await handleInvoicePaid(event, prismaUserDelegate);
-        break;
-      case "customer.subscription.updated":
-        await handleCustomerSubscriptionUpdated(event, prismaUserDelegate);
-        break;
-      case "customer.subscription.deleted":
-        await handleCustomerSubscriptionDeleted(event, prismaUserDelegate);
-        break;
-      default:
-        throw new UnhandledWebhookEventError(event.type);
-    }
-    return response.status(204).send();
-  } catch (error) {
-    if (error instanceof UnhandledWebhookEventError) {
-      // In development, it is likely that we will receive events that we are not handling.
-      // E.g. via the `stripe trigger` command.
-      if (process.env.NODE_ENV === "development") {
-        console.info("Unhandled Stripe webhook event in development: ", error);
-      } else if (process.env.NODE_ENV === "production") {
-        console.error("Unhandled Stripe webhook event in production: ", error);
-      }
-
-      // We must return a 2XX status code, otherwise Stripe will keep retrying the event.
-      return response.status(204).send();
-    }
-
-    console.error("Stripe webhook error:", error);
-    if (error instanceof Error) {
-      return response.status(400).json({ error: error.message });
-    } else {
-      return response
-        .status(500)
-        .json({ error: "Error processing Stripe webhook event" });
-    }
+// Because a checkout session completed could potentially result in a failed payment,
+// we can update the user's payment details here, but confirm credits or a subscription
+// if the payment succeeds in other, more specific, webhooks.
+export async function handleCheckoutSessionCompleted(
+  session: Stripe.Checkout.Session,
+  prismaUserDelegate: PrismaClient["user"]
+) {
+  const userStripeId = validateUserStripeIdOrThrow(session.customer);
+  const { line_items } = await stripe.checkout.sessions.retrieve(session.id, {
+    expand: ['line_items'],
+  });
+  const lineItemPriceId = extractPriceId(line_items);
+  const planId = getPlanIdByPriceId(lineItemPriceId);
+  const plan = paymentPlans[planId];
+  if (plan.effect.kind === 'credits') {
+    return;
   }
-};
+  const { subscriptionPlan } = getPlanEffectPaymentDetails({ planId, planEffect: plan.effect });
 
-function constructStripeEvent(request: express.Request): Stripe.Event {
-  const stripeWebhookSecret = env.STRIPE_WEBHOOK_SECRET;
-  const stripeSignature = request.headers["stripe-signature"];
-  if (!stripeSignature) {
-    throw new Error("Stripe webhook signature not provided");
-  }
-
-  return stripeClient.webhooks.constructEvent(
-    request.body,
-    stripeSignature,
-    stripeWebhookSecret,
+  return updateUserStripePaymentDetails(
+    { userStripeId, subscriptionPlan },
+    prismaUserDelegate
   );
 }
 
-async function handleInvoicePaid(
-  event: Stripe.InvoicePaidEvent,
-  prismaUserDelegate: PrismaClient["user"],
-): Promise<void> {
-  const invoice = event.data.object;
-  const customerId = getCustomerId(invoice.customer);
-  const invoicePaidAtDate = getInvoicePaidAtDate(invoice);
-  const paymentPlanId = getPaymentPlanIdByPaymentProcessorPlanId(
-    getInvoicePriceId(invoice),
-  );
-
-  switch (paymentPlanId) {
-    case PaymentPlanId.Credits10:
-      await updateUserCredits(
-        {
-          paymentProcessorUserId: customerId,
-          datePaid: invoicePaidAtDate,
-          numOfCreditsPurchased: paymentPlans[paymentPlanId].effect.amount,
-        },
-        prismaUserDelegate,
-      );
-      break;
-    case PaymentPlanId.Pro:
-    case PaymentPlanId.Hobby:
-      await updateUserSubscription(
-        {
-          paymentProcessorUserId: customerId,
-          datePaid: invoicePaidAtDate,
-          paymentPlanId,
-          subscriptionStatus: SubscriptionStatus.Active,
-        },
-        prismaUserDelegate,
-      );
-      break;
-    default:
-      assertUnreachable(paymentPlanId);
-  }
+// This is called when a subscription is purchased or renewed and payment succeeds. 
+// Invoices are not created for one-time payments, so we handle them in the payment_intent.succeeded webhook.
+export async function handleInvoicePaid(invoice: Stripe.Invoice, prismaUserDelegate: PrismaClient["user"]) {
+  const userStripeId = validateUserStripeIdOrThrow(invoice.customer);
+  const datePaid = new Date(invoice.period_start * 1000);
+  return updateUserStripePaymentDetails({ userStripeId, datePaid }, prismaUserDelegate);
 }
 
-function getInvoicePriceId(invoice: Stripe.Invoice): Stripe.Price["id"] {
-  const invoiceLineItems = invoice.lines.data;
-  // We only expect one line item.
-  // If your workflow expects more, you should change this function to handle them.
-  if (invoiceLineItems.length !== 1) {
-    throw new Error("There should be exactly one line item in Stripe invoice");
-  }
-
-  const priceId = invoiceLineItems[0].pricing?.price_details?.price;
-  if (!priceId) {
-    throw new Error("Unable to extract price id from items");
-  }
-
-  return priceId;
-}
-
-async function handleCustomerSubscriptionUpdated(
-  event: Stripe.CustomerSubscriptionUpdatedEvent,
-  prismaUserDelegate: PrismaClient["user"],
-): Promise<void> {
-  const subscription = event.data.object;
-
-  // There are other subscription statuses, such as `trialing` that we are not handling.
-  const subscriptionStatus = getOpenSaasSubscriptionStatus(subscription);
-  if (!subscriptionStatus) {
+export async function handlePaymentIntentSucceeded(
+  paymentIntent: Stripe.PaymentIntent,
+  prismaUserDelegate: PrismaClient['user']
+) {
+  // We handle invoices in the invoice.paid webhook. Invoices exist for subscription payments, 
+  // but not for one-time payment/credits products which use the Stripe `payment` mode on checkout sessions.
+  if (paymentIntent.invoice) {
     return;
   }
 
-  const customerId = getCustomerId(subscription.customer);
-  const paymentPlanId = getPaymentPlanIdByPaymentProcessorPlanId(
-    getSubscriptionPriceId(subscription),
-  );
+  const userStripeId = validateUserStripeIdOrThrow(paymentIntent.customer);
+  const datePaid = new Date(paymentIntent.created * 1000);
 
-  const user = await updateUserSubscription(
-    { paymentProcessorUserId: customerId, paymentPlanId, subscriptionStatus },
-    prismaUserDelegate,
-  );
+  // We capture the price id from the payment intent metadata
+  // that we passed in when creating the checkout session in checkoutUtils.ts.
+  const { metadata } = paymentIntent;
 
-  if (subscription.cancel_at_period_end && user.email) {
-    await emailSender.send({
-      to: user.email,
-      subject: "We hate to see you go :(",
-      text: "We hate to see you go. Here is a sweet offer...",
-      html: "We hate to see you go. Here is a sweet offer...",
-    });
+  if (!metadata.priceId) {
+    throw new HttpError(400, 'No price id found in payment intent');
   }
+
+  const planId = getPlanIdByPriceId(metadata.priceId);
+  const plan = paymentPlans[planId];
+  if (plan.effect.kind === 'subscription') {
+    return;
+  }
+
+  const { numOfCreditsPurchased } = getPlanEffectPaymentDetails({ planId, planEffect: plan.effect });
+
+  return updateUserStripePaymentDetails(
+    { userStripeId, numOfCreditsPurchased, datePaid },
+    prismaUserDelegate
+  );
 }
 
-function getOpenSaasSubscriptionStatus(
+export async function handleCustomerSubscriptionUpdated(
   subscription: Stripe.Subscription,
-): SubscriptionStatus | undefined {
-  const stripeToOpenSaasSubscriptionStatus: Record<
-    Stripe.Subscription.Status,
-    SubscriptionStatus | undefined
-  > = {
-    trialing: SubscriptionStatus.Active,
-    active: SubscriptionStatus.Active,
-    past_due: SubscriptionStatus.PastDue,
-    canceled: SubscriptionStatus.Deleted,
-    unpaid: SubscriptionStatus.Deleted,
-    incomplete_expired: SubscriptionStatus.Deleted,
-    paused: undefined,
-    incomplete: undefined,
-  };
+  prismaUserDelegate: PrismaClient["user"]
+) {
+  const userStripeId = validateUserStripeIdOrThrow(subscription.customer);
+  let subscriptionStatus: SubscriptionStatus | undefined;
 
-  const subscriptionStatus =
-    stripeToOpenSaasSubscriptionStatus[subscription.status];
+  const priceId = extractPriceId(subscription.items);
+  const subscriptionPlan = getPlanIdByPriceId(priceId);
 
-  if (
-    subscriptionStatus === SubscriptionStatus.Active &&
-    subscription.cancel_at_period_end
-  ) {
-    return SubscriptionStatus.CancelAtPeriodEnd;
-  }
-
-  return subscriptionStatus;
-}
-
-function getSubscriptionPriceId(
-  subscription: Stripe.Subscription,
-): Stripe.Price["id"] {
-  const subscriptionItems = subscription.items.data;
-  // We only expect one subscription item.
-  // If your workflow expects more, you should change this function to handle them.
-  if (subscriptionItems.length !== 1) {
-    throw new Error(
-      "There should be exactly one subscription item in Stripe subscription",
-    );
-  }
-
-  return subscriptionItems[0].price.id;
-}
-
-async function handleCustomerSubscriptionDeleted(
-  event: Stripe.CustomerSubscriptionDeletedEvent,
-  prismaUserDelegate: PrismaClient["user"],
-): Promise<void> {
-  const subscription = event.data.object;
-  const customerId = getCustomerId(subscription.customer);
-
-  await updateUserSubscription(
-    {
-      paymentProcessorUserId: customerId,
-      subscriptionStatus: SubscriptionStatus.Deleted,
-    },
-    prismaUserDelegate,
-  );
-}
-
-function getCustomerId(
-  customer: string | Stripe.Customer | Stripe.DeletedCustomer | null,
-): Stripe.Customer["id"] {
-  if (!customer) {
-    throw new Error("Customer is missing");
-  } else if (typeof customer === "string") {
-    return customer;
-  } else {
-    return customer.id;
+  // There are other subscription statuses, such as `trialing` that we are not handling and simply ignore
+  // If you'd like to handle more statuses, you can add more cases above. Make sure to update the `SubscriptionStatus` type in `payment/plans.ts` as well
+  if (subscription.status === 'active') {
+    subscriptionStatus = subscription.cancel_at_period_end ? 'cancel_at_period_end' : 'active';
+  } else if (subscription.status === 'past_due') {
+    subscriptionStatus = 'past_due';
+  } 
+  if (subscriptionStatus) {
+    const user = await updateUserStripePaymentDetails({ userStripeId, subscriptionPlan, subscriptionStatus }, prismaUserDelegate);
+    if (subscription.cancel_at_period_end) {
+      if (user.email) {
+        await emailSender.send({
+          to: user.email,
+          subject: 'We hate to see you go :(',
+          text: 'We hate to see you go. Here is a sweet offer...',
+          html: 'We hate to see you go. Here is a sweet offer...',
+        });
+      }
+    }
+    return user;
   }
 }
 
@@ -260,7 +169,26 @@ function getInvoicePaidAtDate(invoice: Stripe.Invoice): Date {
     throw new Error("Invoice has not been paid yet");
   }
 
-  // Stripe returns timestamps in seconds (Unix time),
-  // so we multiply by 1000 to convert to milliseconds.
-  return new Date(invoice.status_transitions.paid_at * 1000);
+function getPlanIdByPriceId(priceId: string): PaymentPlanId {
+  const planId = Object.values(PaymentPlanId).find(
+    (planId) => paymentPlans[planId].getPaymentProcessorPlanId() === priceId
+  );
+  if (!planId) {
+    throw new Error(`No plan with Stripe price id ${priceId}`);
+  }
+  return planId;
+}
+
+function getPlanEffectPaymentDetails({ planId, planEffect }: { planId: PaymentPlanId, planEffect: PaymentPlanEffect}): {
+  subscriptionPlan: PaymentPlanId | undefined;
+  numOfCreditsPurchased: number | undefined;
+} {
+  switch (planEffect.kind) {
+    case 'subscription':
+      return { subscriptionPlan: planId, numOfCreditsPurchased: undefined };
+    case 'credits':
+      return { subscriptionPlan: undefined, numOfCreditsPurchased: planEffect.amount };
+    default:
+      assertUnreachable(planEffect);
+  }
 }
